@@ -304,6 +304,9 @@
   const fmtPct = (v) => (v >= 100 ? fmt1(v) : nfp.format(v)) + '%';
   const ST_LBL = { ok: 'Учитывается', off: 'Исключено', excluded: 'Исключено', nodata: 'Нет данных' };
   const srcStatus = (D) => (D.srcSt = D.srcSt || Object.fromEntries(C.UCOLS.map((u) => [u.id, C.sourceStatus(D.snap, u, state.settings)])));
+  // контингент под значением: «из 11 978»
+  const ofN = (n) => (n === null || n === undefined ? '' : `<small class="of">из ${fmtN(n)}</small>`);
+  const baseN = (r, u) => (r.cont && u.base ? r.cont[u.base] || 0 : null);
   function unifiedCols(D) {
     const hasC = !!D.uni.contingent, mode = hasC ? state.unifiedView : 'count', st = srcStatus(D);
     const cols = [
@@ -313,12 +316,12 @@
       { id: 'share', label: '% от общего числа ошибок', cls: 's4', title: 'Ошибки ОВПО ÷ ошибки всех ОВПО × 100%', get: (r) => r.share, html: (r) => `<td class="s4">${fmt1(r.share)}%</td>` },
     ];
     if (hasC) cols.push({ id: 'contPct', label: '% от контингента ОВПО', cls: 's5', title: 'Все ошибки ОВПО ÷ (обучающиеся + выпускники + ППС этого ОВПО) × 100%', get: (r) => r.contPct,
-      html: (r) => `<td class="s5"${r.contPct === null ? '' : ` title="${fmtN(r.total)} ÷ ${fmtN(r.contAll)} (обучающиеся ${fmtN(r.cont.stud || 0)}, выпускники ${fmtN(r.cont.grad || 0)}, ППС ${fmtN(r.cont.pps || 0)})"`}>${r.contPct === null ? DASH : fmtPct(r.contPct)}</td>` });
+      html: (r) => `<td class="s5"${r.contPct === null ? '' : ` title="${fmtN(r.total)} ÷ ${fmtN(r.contAll)} (обучающиеся ${fmtN(r.cont.stud || 0)}, выпускники ${fmtN(r.cont.grad || 0)}, ППС ${fmtN(r.cont.pps || 0)})"`}>${r.contPct === null ? DASH : fmtPct(r.contPct)}${ofN(r.cont ? r.contAll : null)}</td>` });
     C.UCOLS.forEach((u) => {
       if (st[u.id] === 'off' || st[u.id] === 'excluded') return;
-      if (mode !== 'pct' || !u.base) cols.push({ id: u.id, label: esc(u.label), title: u.label, get: (r) => r.parts[u.id], html: (r) => `<td>${r.parts[u.id] === null ? NODATA : fmtN(r.parts[u.id])}</td>` });
+      if (mode !== 'pct' || !u.base) cols.push({ id: u.id, label: esc(u.label), title: u.label, get: (r) => r.parts[u.id], html: (r) => `<td>${r.parts[u.id] === null ? NODATA : fmtN(r.parts[u.id])}${hasC && mode === 'count' ? ofN(baseN(r, u)) : ''}</td>` });
       if (hasC && u.base && mode !== 'count') cols.push({ id: 'p_' + u.id, label: `${esc(u.label)}, % от числа ${BASE_LBL[u.base]}`, title: `${u.label}: ошибок ÷ число ${BASE_LBL[u.base]} × 100`,
-        get: (r) => r.pct[u.id], html: (r) => `<td>${r.pct[u.id] === null || r.pct[u.id] === undefined ? DASH : fmtPct(r.pct[u.id])}</td>` });
+        get: (r) => r.pct[u.id], html: (r) => `<td>${r.pct[u.id] === null || r.pct[u.id] === undefined ? DASH : fmtPct(r.pct[u.id])}${ofN(baseN(r, u))}</td>` });
     });
     return cols;
   }
@@ -351,12 +354,12 @@
   function exportUnified(D) {
     const hasC = !!D.uni.contingent, st = srcStatus(D), us = C.UCOLS.filter((u) => st[u.id] === 'ok' || st[u.id] === 'nodata');
     const head = ['№', 'ОВПО', 'Общее количество ошибок', '% от общего числа ошибок'];
-    if (hasC) head.push('% от контингента ОВПО');
-    us.forEach((u) => { head.push(u.label); if (hasC && u.base) head.push(`${u.label}: % от числа ${BASE_LBL[u.base]}`); });
+    if (hasC) head.push('Контингент ОВПО, всего', '% от контингента ОВПО');
+    us.forEach((u) => { head.push(u.label); if (hasC && u.base) head.push(`${u.label}: число ${BASE_LBL[u.base]}`, `${u.label}: % от числа ${BASE_LBL[u.base]}`); });
     const aoa = [head];
     D.uni.rows.forEach((r) => {
-      const row = [r.rank, r.name, r.total, +r.share.toFixed(2)]; if (hasC) row.push(r.contPct === null ? null : +r.contPct.toFixed(3));
-      us.forEach((u) => { row.push(r.parts[u.id] === null ? 'Нет данных' : r.parts[u.id]); if (hasC && u.base) row.push(r.pct[u.id] === null || r.pct[u.id] === undefined ? null : +r.pct[u.id].toFixed(3)); });
+      const row = [r.rank, r.name, r.total, +r.share.toFixed(2)]; if (hasC) row.push(r.cont ? r.contAll : null, r.contPct === null ? null : +r.contPct.toFixed(3));
+      us.forEach((u) => { row.push(r.parts[u.id] === null ? 'Нет данных' : r.parts[u.id]); if (hasC && u.base) row.push(baseN(r, u), r.pct[u.id] === null || r.pct[u.id] === undefined ? null : +r.pct[u.id].toFixed(3)); });
       aoa.push(row);
     });
     exportXlsx(`Сводный_рейтинг_ошибок_${D.snap.label.replace(/[^\d.]/g, '')}.xlsx`, aoa, 'Сводный рейтинг', [{ wch: 5 }, { wch: 70 }].concat(head.slice(2).map(() => ({ wch: 18 }))));
