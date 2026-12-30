@@ -68,11 +68,59 @@
     const ex = Object.assign({ sheets: [], tables: [], fields: {} }, s.excl || {});
     return C.withRules(Object.assign(d, s, { excl: ex, critWeights: Object.assign(d.critWeights, s.critWeights), indWeights: Object.assign(d.indWeights, s.indWeights), ucolOn: Object.assign(d.ucolOn, s.ucolOn) }));
   }
+  // Списки ID бывают больше памяти localStorage (около 5 МБ), поэтому хранятся отдельно, в IndexedDB
+  const LS_IDS = 'vuzdash.exportIds';
+  const hasIds = (s) => !!(s.ids && Object.keys(s.ids).some((t) => Object.keys(s.ids[t]).length));
+  const pubIds = (s) => { const b = BUNDLE && (BUNDLE.snapshots || []).find((x) => x.id === s.id); return b && hasIds(b) ? b.ids : null; };
+  const IDS = {
+    db: null, ok: false, saved: new Map(),
+    open() {
+      return new Promise((res) => {
+        try {
+          const q = indexedDB.open('vuzdash', 1);
+          q.onupgradeneeded = () => q.result.createObjectStore('ids');
+          q.onsuccess = () => { this.db = q.result; this.ok = true; res(true); };
+          q.onerror = q.onblocked = () => res(false);
+        } catch (e) { res(false); }
+      });
+    },
+    run(mode, fn) {
+      return new Promise((res, rej) => { const t = this.db.transaction('ids', mode), q = fn(t.objectStore('ids')); t.oncomplete = () => res(q && q.result); t.onerror = t.onabort = () => rej(t.error || new Error('IndexedDB')); });
+    },
+    async sync() {
+      if (!this.ok) return;
+      try {
+        const live = new Set(state.snaps.map((s) => s.id));
+        for (const k of await this.run('readonly', (o) => o.getAllKeys())) if (!live.has(k)) { await this.run('readwrite', (o) => o.delete(k)); this.saved.delete(k); }
+        for (const s of state.snaps) {
+          if (!hasIds(s) || this.saved.get(s.id) === s.ids || pubIds(s)) continue;   // ID из bundle.js повторно не сохраняем
+          await this.run('readwrite', (o) => o.put(s.ids, s.id)); this.saved.set(s.id, s.ids);
+        }
+      } catch (e) { console.error(e); this.ok = false; save(); toast('Не удалось сохранить ID в браузере: они доступны до обновления страницы'); }
+    },
+    async restore() {
+      if (!(await this.open())) return;
+      let n = 0;
+      for (const s of state.snaps.slice()) {
+        if (hasIds(s)) continue;
+        const ids = await this.run('readonly', (o) => o.get(s.id)).catch(() => null);
+        if (ids && state.snaps.includes(s)) { this.saved.set(s.id, ids); touchSnap(s, { ids, idsOmitted: undefined }); n++; }
+      }
+      save();
+      if (n) { invalidate(); const a = document.activeElement; if (!(a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox')) render(); }
+    },
+  };
+  // «Срез 1.xlsx», «Срез_1.xlsx» и «Срез_1 (2).xlsx» — один и тот же файл
+  const fileKey = (n) => String(n || '').toLowerCase().replace(/\s*\(\d+\)(?=\.\w+$)/, '').replace(/[\s_]+/g, '_');
+  const sameFile = (a, b) => !!a && fileKey(a) === fileKey(b);
+  const countIds = (s) => Object.values(s.ids || {}).reduce((a, by) => a + Object.values(by).reduce((b, l) => b + l.reduce((c, e) => c + e.v.split(',').length, 0), 0), 0);
   function save() {
+    IDS.sync();
     // ступенчатое сжатие при нехватке памяти браузера: сначала ID чужих срезов, затем ID всех, затем таблицы чужих срезов
     const pack = (lvl) => JSON.stringify({ basedOn: BUNDLE ? BUNDLE.generated : null, settings: state.settings, cur: state.cur,
       snaps: state.snaps.map((s) => {
         const cur = s.id === state.cur, o = Object.assign({}, s);
+        if (IDS.ok || pubIds(s)) o.ids = undefined;
         if (lvl >= 1 && !cur) o.ids = undefined;
         if (lvl >= 2) o.ids = undefined;
         if (lvl >= 3 && !cur) o.tables = undefined;
@@ -80,7 +128,7 @@
       }) });
     const notes = ['', 'ID записей сохранены только для текущего среза', 'ID записей не сохраняются в браузере (хранилище ограничено)', 'Детализация и ID сохранены только для текущего среза'];
     for (let lvl = 0; lvl <= 3; lvl++) {
-      try { localStorage.setItem(LS, pack(lvl)); if (lvl) toast('Память браузера ограничена: ' + notes[lvl]); return; } catch (e) { /* пробуем сжать сильнее */ }
+      try { localStorage.setItem(LS, pack(lvl)); if (lvl && !(IDS.ok && lvl < 3)) toast('Память браузера ограничена: ' + notes[lvl]); return; } catch (e) { /* пробуем сжать сильнее */ }
     }
     toast('Не удалось сохранить данные в браузере (хранилище переполнено)');
   }
@@ -89,6 +137,9 @@
     if (BUNDLE && (!loc || loc.basedOn !== BUNDLE.generated)) {
       state.snaps = BUNDLE.snapshots || []; state.settings = mergeSettings(BUNDLE.settings); state.published = true;
     } else if (loc) { state.snaps = loc.snaps || []; state.settings = mergeSettings(loc.settings); state.cur = loc.cur; }
+    // ID опубликованных срезов всегда берём из bundle.js: в памяти браузера их копии нет
+    state.snaps = state.snaps.map((s) => { const ids = hasIds(s) ? null : pubIds(s); return ids ? Object.assign({}, s, { ids, idsOmitted: undefined }) : s; });
+    try { state.exportIds = localStorage.getItem(LS_IDS) === '1'; } catch (e) { /* ignore */ }
     state.published = !!BUNDLE;
     state.locked = !!PUB_SETTINGS && !EDIT;
     if (state.locked) state.settings = mergeSettings(PUB_SETTINGS);          // у всех посетителей — настройки владельца
@@ -527,8 +578,9 @@
       <div class="grid k3">${kpiCard(D.cmp ? `Ошибок на ${prev}` : 'Срез для сравнения', has ? fmtN(x.prev) : DASH)}${kpiCard(`Ошибок на ${cur}`, fmtN(has ? x.cur : r.total), extra)}${kpiCard(D.cmp ? `Изменение к ${prev}` : 'Изменение', has ? chgN(x.d) : DASH, has ? chgP(x.pct, x.d) : '')}</div>
       <section class="card"><div class="ch"><h2>Ошибки по направлениям</h2>${all.length > 2 ? `<label class="tog"><input type="checkbox" id="allSnaps"${state.allSnaps ? ' checked' : ''}> Все срезы</label>` : ''}</div><div class="tscroll">${table}</div></section>
       <section class="card"><div class="ch"><h2>Подробно по листам и полям</h2><label class="tog">Срез детализации <select id="detSel">${all.map((s) => `<option value="${s.id}"${s.id === DC.snap.id ? ' selected' : ''}>${esc(s.label)}</option>`).join('')}</select></label></div>
+      ${hasIds(DC.snap) ? '' : `<div class="note${EDIT ? ' warn' : ''}" id="idsNote">${EDIT ? `В срезе ${esc(DC.snap.label)} нет списков ID, поэтому кнопок «Показать ID» нет. Загрузите исходный Excel этого среза ещё раз: «Данные и настройки» → «Загрузка срезов».` : `Списки ID записей для среза ${esc(DC.snap.label)} не опубликованы.`}</div>`}
       ${DET_ORDER.map((id) => sectionHtml(DC, key, id)).join('')}
-      ${DC.snap.idsOmitted ? '<p class="sub">Списки ID записей в опубликованные данные этого среза не включены.</p>' : ''}</section>`;
+      </section>`;
   }
 
 
@@ -701,7 +753,7 @@
       const warn = s.diag && s.diag.warnings.length;
       return `<tr><td><input type="text" data-lbl="${s.id}" value="${esc(s.label)}"></td><td><input type="date" data-date="${s.id}" value="${s.date || ''}"></td>
         <td class="mini">${esc(s.fileName)}</td><td>${fmtN(Object.keys(s.names).length)}</td><td class="fin"><input type="number" min="0" data-fbad="${s.id}" value="${s.fieldsBad === undefined ? '' : s.fieldsBad}" aria-label="Полей с ошибками"> / <input type="number" min="0" data-fall="${s.id}" value="${s.fieldsChecked === undefined ? '' : s.fieldsChecked}" aria-label="Проверено полей"></td>
-        <td>${warn ? `<span class="tag bad">${warn} предупр.</span>` : '<span class="tag good">ок</span>'}${s.missing && s.missing.length ? ' <span class="tag flat">нет листов: ' + s.missing.length + '</span>' : ''}${!s.tables ? ' <span class="tag warn">нет детализации по полям</span>' : ''}
+        <td>${warn ? `<span class="tag bad">${warn} предупр.</span>` : '<span class="tag good">ок</span>'}${s.missing && s.missing.length ? ' <span class="tag flat">нет листов: ' + s.missing.length + '</span>' : ''}${!s.tables ? ' <span class="tag warn">нет детализации по полям</span>' : ''} <span class="tag idst ${hasIds(s) ? 'good' : 'warn'}">${hasIds(s) ? 'ID: ' + fmtN(countIds(s)) : 'нет ID'}</span>
           <details><summary>листы</summary><div class="mini">${(s.diag ? s.diag.sheets : []).map((x) => `${x.found ? '✓' : '✗'} ${esc(x.label)} — ${x.rows} строк`).join('<br>')}${s.diag && s.diag.warnings.length ? '<br><b>' + s.diag.warnings.map(esc).join('<br>') + '</b>' : ''}</div></details></td>
         <td><button class="btn danger sm" data-del="${s.id}">Удалить</button></td></tr>`;
     }).join('');
@@ -742,7 +794,7 @@
         <li><b>Только настройки</b> (учитываемые показатели, веса, список ОВПО): «Скачать settings.js» → замените <code>data/settings.js</code> → commit. Данные перезаливать не нужно. Побеждает более свежий из двух файлов.</li>
         <li>Опубликованные настройки <b>закреплены для всех посетителей</b> — они не могут менять их у себя. Вы правите настройки, нажав «Настройки» в шапке сайта.</li></ol>
       <label class="chip"><input type="checkbox" id="exportIds" ${state.exportIds ? 'checked' : ''}> включить ID записей (студентов / выпускников / ППС) в bundle.js</label>
-      <div class="note warn" style="margin-top:8px">ID-списки заметно увеличивают размер файла, а после публикации доступны всем, у кого есть ссылка на сайт. По умолчанию ID в bundle.js не включаются: данные остаются только агрегатами по ОВПО. Сайт на GitHub Pages общедоступен по ссылке — для служебных данных используйте закрытый доступ или внутренний хостинг.</div>
+      <div class="note warn" style="margin-top:8px">ID-списки заметно увеличивают размер файла, а после публикации доступны всем, у кого есть ссылка на сайт. По умолчанию ID в bundle.js не включаются: данные остаются только агрегатами по ОВПО. ID берутся из исходного Excel: если у среза в таблице выше стоит «нет ID», загрузите его Excel ещё раз — срез обновится на месте. Сайт на GitHub Pages общедоступен по ссылке — для служебных данных используйте закрытый доступ или внутренний хостинг.</div>
       <div class="form-row"><button class="btn" id="exportBundle">Скачать bundle.js</button><button class="btn" id="exportSettings">Скачать settings.js</button><button class="btn danger" id="wipe">Очистить данные в браузере</button></div></div>
     <div class="card" style="margin-top:16px"><h2>Контингент для расчёта % ошибок</h2>
       <div class="sub">Файл Excel со столбцами: ВУЗ (наименование), количество обучающихся, количество выпускников, количество ППС. Загружается один раз, хранится в настройках и публикуется вместе с ними (settings.js / bundle.js) — у всех посетителей проценты одинаковые.</div>
@@ -777,15 +829,18 @@
   async function handleFiles(files) {
     const list = Array.from(files);   // копия: поле выбора файла очищается сразу после события
     loading(true, 'Обработка файлов…'); await tick();
-    let added = 0;
+    let added = 0, back = 0, upd = null;
     for (const f of list) {
       try {
         if (/\.(js|json)$/i.test(f.name)) {
           const b = parseBundleText(await f.text());
           const have = new Set(state.snaps.map((s) => s.id));
-          (b.snapshots || []).forEach((s) => { if (!have.has(s.id)) { state.snaps.push(s); added++; } });
+          (b.snapshots || []).forEach((s) => {
+            if (!have.has(s.id)) { state.snaps.push(s); added++; return; }
+            const o = state.snaps.find((x) => x.id === s.id); if (hasIds(s) && !hasIds(o)) { touchSnap(o, { ids: s.ids, idsOmitted: undefined }); back++; }   // тот же срез, но с ID
+          });
           if (b.settings) state.settings = mergeSettings(b.settings);
-          toast(`Импортировано срезов: ${added}`);
+          toast(`Импортировано срезов: ${added}${back ? `, ID добавлены в срезы: ${back}` : ''}`);
         } else if (/\.xlsx?$/i.test(f.name)) {
           loading(true, `Разбираю «${f.name}»…`); await tick();
           const buf = new Uint8Array(await f.arrayBuffer());
@@ -796,12 +851,17 @@
             const names = readNamesList(buf);
             if (names.length) { state.settings.activeNames = names; toast(`Загружен список ОВПО: ${names.length}`); continue; }
           }
-          state.snaps.push(snap); added++;
+          // тот же файл, а у сохранённого среза нет ID: обновляем срез на месте, без дубля
+          const old = hasIds(snap) && state.snaps.find((x) => !hasIds(x) && (sameFile(x.fileName, snap.fileName) || (snap.date && x.date === snap.date)));
+          if (old) {
+            upd = old.id; state.snaps = state.snaps.map((x) => (x === old ? Object.assign({}, snap, { id: old.id, label: old.label, date: old.date, fieldsBad: old.fieldsBad, fieldsChecked: old.fieldsChecked }) : x));
+            toast(`Срез ${old.label} обновлён: добавлено ID — ${fmtN(countIds(snap))}`);
+          } else { state.snaps.push(snap); added++; }
           if (snap.diag.warnings.length) toast(`«${f.name}»: ${snap.diag.warnings.length} предупр. — см. «Данные и настройки»`);
         } else toast(`Неподдерживаемый файл: ${f.name}`);
       } catch (e) { console.error(e); toast(`Ошибка при чтении «${f.name}»: ${e.message}`); }
     }
-    if (added) { const all = sortedSnaps(); state.cur = all[all.length - 1].id; }
+    if (added) { const all = sortedSnaps(); state.cur = all[all.length - 1].id; } else if (upd) state.cur = upd;
     invalidate(); save(); loading(false); render();
   }
 
@@ -861,8 +921,9 @@
     else if (t.id === 'pickActive') { if (lockedMsg()) return; $('#activeInput').click(); }
     else if (t.id === 'clearActive') { if (lockedMsg()) return; state.settings.activeNames = null; changeSettings(); }
     else if (t.id === 'exportBundle') {
-      const withIds = state.exportIds;
-      const snaps = state.snaps.map((s) => { if (withIds) return s; const o = Object.assign({}, s); if (s.ids) { o.idsOmitted = true; o.ids = undefined; } return o; });
+      const withIds = state.exportIds, noIds = withIds ? state.snaps.filter((s) => !hasIds(s)).map((s) => s.label) : [];
+      if (noIds.length && !confirm(`${noIds.length === state.snaps.length ? 'Ни в одном срезе нет списков ID' : 'Нет списков ID в срезах'}: ${noIds.join(', ')}. В bundle.js по ним ID не попадут. Чтобы добавить ID, сначала загрузите исходный Excel этих срезов ещё раз. Всё равно скачать?`)) return;
+      const snaps = state.snaps.map((s) => { if (withIds) return hasIds(s) ? Object.assign({}, s, { idsOmitted: undefined }) : s; const o = Object.assign({}, s); if (s.ids) { o.idsOmitted = true; o.ids = undefined; } return o; });
       const b = { version: 2, generated: new Date().toISOString(), settings: Object.assign({}, state.settings, { _updated: new Date().toISOString() }), snapshots: snaps };
       download('bundle.js', '/* Данные дашборда ОВПО' + (withIds ? ' (включая ID записей)' : ': только агрегаты по ОВПО, без ID записей') + '. Положите файл в папку data/ */\nwindow.VUZ_BUNDLE = ' + JSON.stringify(b) + ';\n', 'text/javascript');
       toast('bundle.js скачан — положите его в папку data/ и отправьте на GitHub');
@@ -912,7 +973,7 @@
       if (lockedMsg()) return;
       f.arrayBuffer().then((b) => { const names = readNamesList(new Uint8Array(b)); state.settings.activeNames = names; toast(`Загружен список ОВПО: ${names.length}`); changeSettings(); }); t.value = '';
     }
-    else if (t.id === 'exportIds') { state.exportIds = t.checked; }
+    else if (t.id === 'exportIds') { state.exportIds = t.checked; try { localStorage.setItem(LS_IDS, t.checked ? '1' : '0'); } catch (x) { /* ignore */ } }
     else if (t.id === 'unifiedView') { state.unifiedView = t.value; const D = derive(); if (D) fillUnified(D); }
     else if (t.id === 'contInput') { const f = t.files[0]; t.value = ''; if (f) loadContingent(f); }
     else if (t.id === 'dynMetric') { state.dynMetric = t.value; render(); }
@@ -955,6 +1016,6 @@
   window.addEventListener('drop', (e) => { if (!e.target.closest('.drop')) { e.preventDefault(); if (e.dataTransfer.files.length) handleFiles(e.dataTransfer.files); } });
 
   /* ------------------------------------------------------------ старт */
-  load(); render();
+  load(); render(); IDS.restore();
   window.__vuzdash = { state, derive, handleFiles, shortName };   // для отладки и тестов
 })();

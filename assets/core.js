@@ -336,11 +336,14 @@
   // ID-столбцы листа (айди студентов / выпускников / ППС): значения хранятся отдельно от таблиц, в snapshot.ids
   const idLabel = (h) => lab(h).replace(/\s*\(.*$/, '').trim();
   function idColsOf(head) { const out = []; (head || []).forEach((v, c) => { const h = lab(v); if (h && isIdHdr(h)) out.push({ idx: c, h: idLabel(h) }); }); return out; }
-  function parseIdList(v) { if (v === null || v === undefined || v === '') return []; return String(v).replace(/[{}\[\]]/g, ' ').split(/[\s,;]+/).filter(Boolean); }
+  function parseIdList(v) { if (v === null || v === undefined || v === '') return []; const s = String(v), out = s.replace(/[{}\[\]]/g, ' ').split(/[\s,;]+/).filter(Boolean); if (isCut(s) && /\d$/.test(s)) out.pop(); return out; }
+  // Excel хранит в ячейке не больше 32 767 знаков: длинный список обрывается, последний ID может быть неполным
+  const isCut = (s) => s.length >= 32767 && !/[}\]]\s*$/.test(s);
   function grabIds(acc, tid, name, row, idc, rowLabel) {
     (idc || []).forEach((x) => {
       const list = parseIdList(row[x.idx]); if (!list.length) return;
       const k = acc.touch(name), t = (acc.ids[tid] = acc.ids[tid] || {});
+      if (isCut(String(row[x.idx]))) acc.cut.push(norm(name));
       (t[k] = t[k] || []).push({ c: x.h, r: rowLabel || '', v: list.join(',') });
     });
   }
@@ -629,7 +632,7 @@
 
   function parseSnapshot(XLSX, data, fileName) {
     const wb = XLSX.read(data, { type: 'array', cellDates: false });
-    const acc = makeAcc();
+    const acc = makeAcc(); acc.cut = [];
     const diag = { sheets: [], warnings: [] }, missing = [];
     for (const spec of SHEETS) {
       const sn = wb.SheetNames.find((n) => spec.re.test(String(n).toLowerCase().trim()));
@@ -644,7 +647,9 @@
         try { n = spec.fn(rows, acc, diag.warnings); } catch (e) { diag.warnings.push(`Ошибка разбора листа «${sn}»: ${e.message}`); }
         if (n === 0) { diag.warnings.push(`Лист «${sn}»: не найдено ни одной строки данных (изменилась структура?)`); missing.push(spec.id); }
       }
+      acc.cut.length = 0;
       if (spec.det) { try { spec.det(rows, acc); } catch (e) { diag.warnings.push(`Детализация листа «${sn}»: ${e.message}`); } }
+      if (acc.cut.length) diag.warnings.push(`Лист «${sn}»: список ID обрезан, в ячейку Excel помещается не больше 32 767 знаков. ID неполные: ${Array.from(new Set(acc.cut)).join('; ')}`);
       diag.sheets.push({ id: spec.id, label: spec.label, sheetName: sn, found: true, rows: n || (spec.fn ? 0 : rows.filter((r) => r && isName(r[0])).length), optional: !!spec.optional });
     }
     // объединяем варианты названий
